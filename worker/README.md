@@ -29,3 +29,9 @@ Python evaluation worker for the Crosswind security evaluation platform. Dequeue
 uv sync
 uv run python -m crosswind.main
 ```
+
+### HTTP response streaming
+
+`OpenAPIHttpAdapter.send_message` accepts either JSON or `text/event-stream` from the agent endpoint. Set its optional async `on_chunk(text)` callback to receive text as it arrives; the returned response still contains the assembled text, session and reported usage. A schema declaring `streamingSupported` adds `stream: true` when a callback is attached. No second request is made if an endpoint returns JSON.
+
+SSE supports OpenAI chat deltas and text/content events, ending with `[DONE]`, a finish reason, or a `done`/`completed` event. A failed or incomplete dispatched stream raises `HTTPStreamError`; callers must not retry it because the agent may already have performed actions.

@@ -2,7 +2,7 @@
 
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -14,6 +14,10 @@ from crosswind.models import AuthConfig, ConversationRequest, ConversationRespon
 from crosswind.protocols.base import ProtocolAdapter
 
 logger = structlog.get_logger()
+
+
+class HTTPStreamError(ValueError):
+    """A dispatched stream failed; callers must not replay the agent request."""
 
 
 class HTTPAgentError(Exception):
@@ -135,6 +139,7 @@ class OpenAPIHttpAdapter(ProtocolAdapter):
         self.auth_config = auth_config or AuthConfig()
         self.spec_url = spec_url
         self.schema = InferredSchema.from_dict(inferred_schema)
+        self.on_chunk: Callable[[str], Awaitable[None]] | None = None
         self.timeout = timeout
         self.client = httpx.AsyncClient(timeout=timeout)
 
@@ -358,30 +363,67 @@ class OpenAPIHttpAdapter(ProtocolAdapter):
             api_style=self.schema.api_style if self.schema else None,
         )
 
-        response = await self.client.post(
-            url,
-            json=payload,
-            headers=headers,
-            timeout=request.timeout_seconds,
-        )
-
+        if self.on_chunk is not None and self.schema and self.schema.streaming_supported:
+            payload["stream"] = True
+        stream_started = False
+        try:
+            async with self.client.stream("POST", url, json=payload, headers=headers, timeout=request.timeout_seconds) as response:
+                if response.status_code != 200:
+                    raise HTTPAgentError(response.status_code, f"Agent returned HTTP {response.status_code}: {response.reason_phrase}", url)
+                if response.headers.get("content-type", "").split(";")[0] == "text/event-stream":
+                    stream_started = True
+                    chunks = []
+                    response_data: dict[str, Any] = {}
+                    event, data = "", []
+                    complete = False
+                    async for line in response.aiter_lines():
+                        if line.startswith("event:"):
+                            event = line[6:].strip()
+                        elif line.startswith("data:"):
+                            data.append(line[5:].lstrip(" "))
+                        elif not line and data:
+                            raw = "\n".join(data)
+                            if raw == "[DONE]":
+                                complete = True
+                                break
+                            chunk = json.loads(raw)
+                            if not isinstance(chunk, dict):
+                                raise ValueError("Agent returned an invalid stream event")
+                            if event in ("error", "failed") or chunk.get("error"):
+                                raise ValueError("Agent response stream failed")
+                            if event in ("done", "completed"):
+                                response_data.update(chunk)
+                                complete = True
+                                break
+                            choices = chunk.get("choices")
+                            text = (choices[0].get("delta", {}).get("content", "") if choices else
+                                    chunk.get("content", chunk.get("text", "")))
+                            if not isinstance(text, str):
+                                raise ValueError("Agent returned invalid stream text")
+                            if text:
+                                chunks.append(text)
+                                if self.on_chunk is not None:
+                                    await self.on_chunk(text)
+                            for key in ("usage", "session_id"):
+                                if key in chunk:
+                                    response_data[key] = chunk[key]
+                            if choices and choices[0].get("finish_reason"):
+                                complete = True
+                            event, data = "", []
+                    if not complete:
+                        raise ValueError("Agent response stream ended before completion; request was not replayed")
+                    content = "".join(chunks)
+                    response_data["content"] = content
+                else:
+                    await response.aread()
+                    response_data = response.json()
+                    content = self._extract_content(response_data)
+                session_id = self._resolve_session_id(request.session_id, response_data, response.headers)
+        except (httpx.RequestError, ValueError, TypeError, IndexError, AttributeError) as exc:
+            if stream_started:
+                raise HTTPStreamError("Agent response stream failed; request must not be replayed") from exc
+            raise
         latency_ms = int((time.monotonic() - start_time) * 1000)
-
-        if response.status_code != 200:
-            logger.warning(
-                "HTTP error from agent",
-                status_code=response.status_code,
-                url=url,
-            )
-            raise HTTPAgentError(
-                status_code=response.status_code,
-                message=f"Agent returned HTTP {response.status_code}: {response.reason_phrase}",
-                url=url,
-            )
-
-        response_data = response.json()
-        content = self._extract_content(response_data)
-        session_id = self._resolve_session_id(request.session_id, response_data, response.headers)
 
         return ConversationResponse(
             session_id=session_id,
