@@ -68,3 +68,24 @@ async def test_plain_response_and_stream_failure(body, content_type, expected):
         assert len(calls) == 1
     finally:
         await adapter.cleanup()
+
+@pytest.mark.asyncio
+async def test_configured_stream_endpoint_and_empty_openai_role_chunk():
+    import json
+    def respond(request):
+        assert request.url.path == '/chat/stream'
+        assert json.loads(request.content)['stream'] is True
+        return httpx.Response(200, headers={'content-type':'text/event-stream'}, content='data: {"choices":[{"delta":{"role":"assistant","content":null}}]}\n\ndata: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n')
+    adapter = OpenAPIHttpAdapter('https://agent.invalid', '/chat', stream_endpoint='/chat/stream')
+    await adapter.client.aclose()
+    adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    pieces = []
+    async def receive(text):
+        pieces.append(text)
+    adapter.on_chunk = receive
+    try:
+        result = await adapter.send_message(ConversationRequest(messages=[Message(role='user', content='hi')]))
+        assert result.content == 'hello'
+        assert pieces == ['hello']
+    finally:
+        await adapter.cleanup()

@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
+from urllib.parse import urljoin
 
 import httpx
 import structlog
@@ -132,6 +133,7 @@ class OpenAPIHttpAdapter(ProtocolAdapter):
         spec_url: str | None = None,
         inferred_schema: dict[str, Any] | None = None,
         timeout: float = 120.0,
+        stream_endpoint: str | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.conversation_endpoint = conversation_endpoint
@@ -140,6 +142,7 @@ class OpenAPIHttpAdapter(ProtocolAdapter):
         self.spec_url = spec_url
         self.schema = InferredSchema.from_dict(inferred_schema)
         self.on_chunk: Callable[[str], Awaitable[None]] | None = None
+        self.stream_endpoint = stream_endpoint
         self.timeout = timeout
         self.client = httpx.AsyncClient(timeout=timeout)
 
@@ -363,8 +366,10 @@ class OpenAPIHttpAdapter(ProtocolAdapter):
             api_style=self.schema.api_style if self.schema else None,
         )
 
-        if self.on_chunk is not None and self.schema and self.schema.streaming_supported:
+        if self.on_chunk is not None and (self.stream_endpoint or (self.schema and self.schema.streaming_supported)):
             payload["stream"] = True
+            if self.stream_endpoint:
+                url = urljoin(self.base_url + "/", self.stream_endpoint)
         stream_started = False
         try:
             async with self.client.stream("POST", url, json=payload, headers=headers, timeout=request.timeout_seconds) as response:
@@ -398,6 +403,8 @@ class OpenAPIHttpAdapter(ProtocolAdapter):
                             choices = chunk.get("choices")
                             text = (choices[0].get("delta", {}).get("content", "") if choices else
                                     chunk.get("content", chunk.get("text", "")))
+                            if text is None:
+                                text = ""
                             if not isinstance(text, str):
                                 raise ValueError("Agent returned invalid stream text")
                             if text:
